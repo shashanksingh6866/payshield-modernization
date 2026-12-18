@@ -1,0 +1,141 @@
+PAYSHIELD MODERNIZATION — TASK 7: ARCHITECTURE DECISION RECORD (ADR-001)
+================================================================================
+Formal Architecture Decision Record & Enterprise Data Architecture Evaluation
+(Kimball vs. Inmon vs. Data Vault vs. Lakehouse/Medallion vs. Data Mesh)
+================================================================================
+
+1. ARCHITECTURAL COMPARISON MATRIX
+--------------------------------------------------------------------------------
+CTO Challenge: "Why should we use this architecture instead of simply building 
+another centralized warehouse?"
+
+EVALUATION OF ENTERPRISE DATA ARCHITECTURES:
+
+1. KIMBALL (Dimensional Data Warehouse)
+   - Strengths: Highly optimized for BI reporting; intuitive star schemas for 
+     business analysts; fast ad-hoc SQL performance.
+   - Weaknesses: Fragile against frequent upstream schema changes; poor handling 
+     of raw streaming data; high upfront ETL transformation latency.
+   - Operational Complexity: Low to Medium (Traditional RDBMS / SQL-based).
+   - Governance & Audit: Centralized data marts; schema rigidity delays audit ingest.
+   - Scalability: Moderate query scaling; poor real-time streaming scalability.
+   - PayShield Suitability: PARTIALLY SUITABLE. Excellent for Gold layer serving, 
+     but fails the <= 30-second streaming fraud SLA.
+
+2. INMON (Corporate Information Factory - 3NF)
+   - Strengths: Single enterprise source of truth (3NF); consistent data model across 
+     the organization; high data integrity.
+   - Weaknesses: Extremely slow delivery cycles; high ETL latency (4-hour batch bottleneck); 
+     expensive and complex to modify.
+   - Operational Complexity: High (Complex 3NF ETL orchestration and data mart loading).
+   - Governance & Audit: Centralized 3NF governance; good historical audit trail.
+   - Scalability: High batch volume scaling; poor real-time throughput.
+   - PayShield Suitability: NOT SUITABLE. Batch-oriented nature cannot handle 
+     5,000 transactions/second real-time streaming.
+
+3. DATA VAULT 2.0 (Hubs / Links / Satellites)
+   - Strengths: Highly resilient to schema drift; Hubs, Links, and Satellites decoupling 
+     allows parallel loading; built specifically for strict auditability.
+   - Weaknesses: High table proliferation; expensive multi-table joins degrade low-latency 
+     API queries; steep developer learning curve.
+   - Operational Complexity: High (Requires specialized ETL frameworks and hash-key generation).
+   - Governance & Audit: Automated hash-key governance; 100% audit tracking and lineage.
+   - Scalability: High parallel load scalability; complex query join scaling challenges.
+   - PayShield Suitability: PARTIALLY SUITABLE. Outstanding for Gold audit vault, 
+     but too heavy for sub-second real-time API serving.
+
+4. LAKEHOUSE / MEDALLION ARCHITECTURE (AWS Delta Lake / Apache Iceberg) [CHOSEN]
+   - Strengths: Unified batch and real-time streaming; ACID transactions on object storage; 
+     sub-second API reads; decoupled compute and storage.
+   - Weaknesses: Requires small-file compaction tuning (OPTIMIZE / Z-ORDER); 
+     Delta/Iceberg metadata management overhead.
+   - Operational Complexity: Medium (Managed via PySpark Structured Streaming and Delta APIs).
+   - Governance & Audit: Unified AWS Glue Data Catalog & IAM RBAC; ACID time-travel auditing; 
+     7-year immutable S3 Glacier archiving.
+   - Scalability: Virtually Infinite (Decoupled S3 storage + elastic ECS Fargate / EMR compute).
+   - PayShield Suitability: OPTIMAL (CHOSEN ARCHITECTURE). Satisfies peak 5,000 tx/sec 
+     throughput, <= 30-second fraud availability SLA, and <= 500-millisecond API response times.
+
+5. DATA MESH (Decentralized Domain Mesh)
+   - Strengths: Decentralized domain autonomy; domain-driven data products; rapid 
+     independent team velocity.
+   - Weaknesses: High organizational friction; risk of domain silos and duplicated 
+     cloud infrastructure; complex cross-domain querying.
+   - Operational Complexity: High (Requires dedicated platform engineering team and 
+     federated computational governance).
+   - Governance & Audit: Federated governance; difficult to enforce uniform 7-year 
+     retention across decentralized domains.
+   - Scalability: High organizational scaling; redundant infrastructure scaling.
+   - PayShield Suitability: OVER-ENGINEERED. Unnecessary complexity for a focused, 
+     dedicated payments and fraud platform.
+
+
+2. ARCHITECTURE DECISION RECORD (ADR-001)
+--------------------------------------------------------------------------------
+TITLE: Modernization of PayShield Core Payment Infrastructure Architecture
+STATUS: APPROVED
+DATE: 2026-03-31
+
+DECISION CONTEXT:
+PayShield Bank operates a legacy card transaction processing platform handling 
+up to 5,000 transactions/second at peak. The current platform relies on an on-premise 
+relational database and 4-hour batch ETL pipelines. This batch latency prevents 
+real-time fraud detection, creating unacceptable financial exposure. Furthermore, 
+regulatory compliance mandates 7-year immutable transaction retention with 
+point-in-time audit capabilities.
+
+OPTIONS CONSIDERED:
+1. Kimball Dimensional Data Warehouse (RDBMS / Cloud Warehouse)
+2. Inmon Corporate Information Factory (3NF Enterprise Warehouse)
+3. Data Vault 2.0 Architecture
+4. AWS Medallion Lakehouse Architecture (Delta Lake / Iceberg) [SELECTED]
+5. Data Mesh Decentralized Architecture
+
+DECISION DRIVERS:
+1. High-throughput real-time streaming ingestion (5,000 transactions/second peak).
+2. Real-time fraud availability SLA (sub-30-second fraud scoring signal generation).
+3. Low-latency analytical API access (<= 500 milliseconds response time).
+4. Strict regulatory audit compliance (7-year immutable data retention with time-travel).
+5. Cost efficiency via decoupled storage and compute on cloud infrastructure.
+
+CHOSEN ARCHITECTURE:
+We select the AWS Cloud-Native Medallion Lakehouse Architecture (Delta Lake / 
+Apache Iceberg on Amazon S3) supplemented by a hybrid Data Vault 2.0 structure in 
+the Gold layer for historical audit tracking.
+
+- Bronze Layer (Raw Ingestion): Amazon MSK streams raw JSON payment events into 
+  append-only S3 Delta Lake tables.
+- Silver Layer (Cleansed & Enriched): PySpark Structured Streaming validates schemas, 
+  applies 24-hour event watermarking, joins merchant risk SCD Type 2 tables, and 
+  isolates anomalies into a Dead Letter Queue (DLQ).
+- Gold Layer (Curated Serving & Audit Vault): Aggregates data into dimensional 
+  Star Schemas for fast API reads (<= 500ms) and Data Vault 2.0 Hubs/Links/Satellites 
+  for 7-year audit retention.
+
+CONSEQUENCES & BENEFITS:
+- Eliminates 4-hour batch latency, meeting the <= 30-second fraud availability SLA.
+- Provides ACID transaction semantics on S3, preventing dirty reads during streaming.
+- Reduces infrastructure costs by ~40% through decoupled compute and storage.
+- Enables time-travel queries for regulatory auditors to inspect past database states.
+
+RISKS & MITIGATION:
+- Risk: Small File Problem on S3 degrading query performance over time.
+  Mitigation: Automated OPTIMIZE and Z-ORDER file compaction scheduled every 2 hours.
+- Risk: Upstream stream schema drift.
+  Mitigation: Strict schema enforcement with bad records routed to a Dead Letter Queue (DLQ).
+
+MIGRATION APPROACH:
+Execution follows a 7-phase zero-downtime transition sequence:
+ON-PREM -> HYBRID -> CLOUD PILOT -> DUAL RUN -> VALIDATION -> CUTOVER -> DECOMMISSION
+Utilizes Strangler Fig proxy routing on AWS API Gateway and Canary traffic shifting 
+(10% -> 25% -> 50% -> 100%).
+
+ROLLBACK APPROACH:
+If HTTP 5xx error rates exceed 0.5% or API 99th percentile response time exceeds 1,000ms 
+during canary routing, Amazon Route 53 DNS and API Gateway automatically revert 100% 
+of live traffic back to the on-premise system within 10 seconds.
+
+GOVERNANCE APPROVAL:
+- Chief Technology Officer (CTO)
+- Lead Data Architect
+- Head of Regulatory Compliance

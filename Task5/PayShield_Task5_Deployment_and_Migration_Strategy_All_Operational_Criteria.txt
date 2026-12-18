@@ -1,0 +1,172 @@
+PAYSHIELD MODERNIZATION — TASK 5: DEPLOYMENT & MIGRATION STRATEGY
+================================================================================
+Comprehensive Architectural & Operational Blueprint
+================================================================================
+
+1. ARCHITECTURAL MIGRATION STRATEGY & APPROACH JUSTIFICATION
+--------------------------------------------------------------------------------
+Migrating a mission-critical banking payment infrastructure handling up to 5,000 
+transactions/second requires absolute zero downtime, financial parity, and strict 
+regulatory compliance. Switching off the on-premise system overnight via a 
+"Big Bang" deployment introduces catastrophic operational, financial, and compliance 
+risks. To eliminate risk, we evaluate candidate architectural deployment patterns 
+and select an optimal hybrid combination:
+
+- Greenfield Strategy (SELECTED - Target Cloud Build):
+  Building the target cloud architecture from scratch on AWS without legacy 
+  constraints. Used to build AWS MSK, Glue/Spark Medallion Lakehouse, and FastAPI 
+  microservices cleanly.
+
+- Hybrid Architecture (SELECTED - Core Operational Mode):
+  Operating on-premise and cloud systems simultaneously during transition. Bridges 
+  legacy batch systems with AWS cloud streaming during pilot, dual-run, and validation.
+
+- Strangler Fig Pattern (SELECTED - Core Ingestion Routing):
+  Placing an API proxy (AWS API Gateway) in front of legacy services to incrementally 
+  intercept and route API calls to new cloud microservices without breaking existing 
+  client payment channels or requiring client-side configuration changes.
+
+- Rolling Deployment (REJECTED - Infrastructure Migration):
+  Replacing application instances node-by-node within a single cluster. Suitable 
+  for application upgrades within a cluster, but insufficient for full 
+  on-premise-to-cloud platform migration.
+
+- Blue-Green Deployment (SELECTED - Cutover Router Safety):
+  Maintaining two production environment paths (Blue=Live On-Premise, Green=AWS Cloud) 
+  and switching router traffic instantly at the API Gateway level for zero-downtime 
+  cutover and instant failback capability.
+
+- Canary Deployment (SELECTED - Traffic Cutover Strategy):
+  Routing a small percentage of live read/write traffic (10% -> 25% -> 50% -> 100%) 
+  to the cloud to monitor telemetry under real load and minimize blast radius.
+
+- Immutable Infrastructure (SELECTED - DevSecOps Standard):
+  Deploying immutable container images (AWS ECS Fargate/Docker) that are never updated 
+  in-place to guarantee deterministic, repeatable deployments and eliminate configuration drift.
+
+
+2. REQUIRED MIGRATION SEQUENCE & TRANSITION BLUEPRINT
+--------------------------------------------------------------------------------
+The migration follows a strict 7-phase sequence to ensure seamless data flow, 
+zero downtime, and complete financial reconciliation:
+
+  [1. ON-PREM] ---> [2. HYBRID] ---> [3. CLOUD PILOT] ---> [4. DUAL RUN]
+                                                                  |
+  [7. DECOMMISSION] <--- [6. CUTOVER] <--- [5. VALIDATION] <------┘
+
+PHASE DETAILS & REQUIRED ACTIONS:
+
+1. ON-PREM (Baseline Legacy State)
+   - Technical Actions: Existing baseline state. 100% of payment attempts and 
+     4-hour batch ETL jobs execute on-premise.
+   - Exit Gate: Baseline SLA, throughput, latency (p95/p99), and error metrics 
+     fully benchmarked and logged.
+
+2. HYBRID (Strangler Fig Proxy)
+   - Technical Actions: Deploy Strangler Proxy on AWS API Gateway. Proxy receives all 
+     incoming payment requests and forwards 100% to on-premise backend services.
+   - Exit Gate: Proxy network overhead <= 5ms; zero disruption to card channels.
+
+3. CLOUD PILOT (Shadow Stream)
+   - Technical Actions: Enable dual-write event streaming via Kafka connectors to 
+     Amazon MSK. Ingest raw events into AWS Bronze Delta Lake without writing back 
+     to operational stores.
+   - Exit Gate: MSK ingestion matches peak 5,000 tx/sec throughput without dropped 
+     messages or buffer backpressure.
+
+4. DUAL RUN (Parallel Processing)
+   - Technical Actions: Process live streaming events through AWS Glue/Spark 
+     Silver and Gold layers while legacy 4-hour batch ETL continues running 
+     concurrently on identical live datasets.
+   - Exit Gate: Zero data loss across dual pipelines; pipeline stability verified.
+
+5. VALIDATION (Data Reconciliation)
+   - Technical Actions: Automated PySpark Data Reconciliation Engine runs hourly, 
+     comparing legacy database relational snapshots against Cloud Gold Delta tables.
+   - Exit Gate: Row count match = 100%, Financial volume variance = $0.00 for 14 
+     consecutive days.
+
+6. CUTOVER (Canary Traffic Switch)
+   - Technical Actions: Canary routing incrementally shifts live read/write traffic 
+     to Cloud Analytics API and microservices (10% -> 25% -> 50% -> 100%).
+   - Exit Gate: API response latency <= 500ms, Real-time fraud availability <= 30s, 
+     HTTP error rate < 0.01%.
+
+7. DECOMMISSION (Final Sunset)
+   - Technical Actions: Archive legacy DB snapshots to S3 Glacier (7-year retention), 
+     revoke legacy access credentials, and power down on-premise hardware.
+   - Exit Gate: Written formal sign-off from CTO, Head of Regulatory Compliance, 
+     and Lead Data Architect.
+
+
+3. AUTOMATED DATA RECONCILIATION ENGINE LOGIC
+--------------------------------------------------------------------------------
+To guarantee 100% financial and audit accuracy before cutover, an automated PySpark 
+Reconciliation Engine executes on every batch run:
+
+Reconciliation Workflow & Logic:
+1. Extract legacy batch total counts and total transaction amounts grouped by 
+   Period (YYYY-MM) and Country Code from the legacy database via JDBC.
+2. Extract Cloud Gold layer total counts and total settlement amounts grouped by 
+   Period (YYYY-MM) and Country Code from S3 Delta Lake tables.
+3. Perform Full Outer Join between legacy metrics and cloud Gold metrics on 
+   Period and Country Code.
+4. Calculate Metrics:
+   - Volume Variance = abs(Legacy Total Amount - Cloud Payment Volume)
+   - Count Variance  = abs(Legacy Transaction Count - Cloud Transaction Count)
+5. Strict Assertion Gate:
+   - IF Volume Variance > $0.001 OR Count Variance > 0:
+     Raise CRITICAL RECONCILIATION FAILURE exception, trigger PagerDuty alert, 
+     and automatically halt cutover progression.
+   - ELSE:
+     Log successful 100% data parity verification.
+
+
+4. COMPLETE OPERATIONAL CRITERIA & SPECIFICATIONS (EXPLICITLY ITEMIZED)
+--------------------------------------------------------------------------------
+
+1. CUTOVER CRITERIA (GO-LIVE GATES):
+   - Data Parity Gate: 14 consecutive days of 100% data parity between legacy batch 
+     reports and cloud Gold aggregates ($0.00 financial volume variance, 0 count diff).
+   - SLA Performance Gate: Real-time fraud availability <= 30 seconds and API 
+     response latency <= 500ms under 5,000 tx/sec peak load stress tests.
+   - Availability Gate: 99.99% high availability with zero high-severity incidents 
+     logged in AWS CloudWatch during the 14-day validation window.
+   - Compliance Gate: 100% immutability and retention validation for 7-year audit data.
+
+2. ROLLBACK CRITERIA:
+   - Error Rate Trigger: HTTP 5xx error rate exceeds 0.5% over any 5-minute window 
+     during canary routing.
+   - Latency Spike Trigger: API 99th percentile response time exceeds 1,000 ms.
+   - Data Drift Trigger: Stream processing backlog exceeding 100,000 uncommitted 
+     messages or financial mismatch > $0.00 during canary window.
+   - Automated Action: Amazon Route 53 DNS and API Gateway automatically revert 100% 
+     of live traffic back to the on-premise legacy backend within 10 seconds.
+
+3. DATA RECONCILIATION:
+   - Automated PySpark hourly reconciliation joining legacy relational snapshots 
+     with Cloud Gold Delta Lake tables on Period and Country Code.
+   - Compares total transaction counts and financial volumes ($0.00 variance tolerance).
+   - Automated execution halts cutover immediately upon detection of any discrepancy.
+
+4. API HEALTH CHECKS:
+   - Automated synthetic ping to GET /health endpoint every 10 seconds.
+   - Validates database connection pool status, Kafka consumer group lag (<50ms delay), 
+     and container CPU/RAM utilization (<75%).
+
+5. SMOKE TESTS:
+   - Automated pre-cutover synthetic test suite executed prior to each canary step.
+   - Runs end-to-end simulated payment transactions, verifies Pydantic V2 request/response 
+     validation, verifies OAuth2/JWT RBAC token checks, and asserts HTTP 200 responses.
+
+6. MONITORING & TELEMETRY:
+   - Real-time CloudWatch dashboards monitoring API latency, throughput, error rates, 
+     and container resource utilization.
+   - Custom Grafana dashboards displaying Kafka consumer group lag and Delta Lake write latencies.
+   - AWS X-Ray distributed tracing for end-to-end transaction journey tracking.
+
+7. WHO APPROVES PRODUCTION CUTOVER:
+   - Explicit written formal sign-off required from all three designated authorities:
+     1. Chief Technology Officer (CTO)
+     2. Head of Regulatory Compliance
+     3. Lead Data Architect

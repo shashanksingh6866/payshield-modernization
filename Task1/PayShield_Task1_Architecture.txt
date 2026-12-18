@@ -1,0 +1,157 @@
+PayShield Modernization — Task 1: Architecture & Cloud Design
+Detailed Technical Specification & AWS Cloud Architecture Mapping
+
+================================================================================
+1. Fundamentals: What Are We Modernizing?
+================================================================================
+
+Currently, PayShield Bank processes payments on-premise and pushes data to separate databases (Fraud DB, Reporting DB, Finance DB) via 4-hour batch ETL jobs.
+
+Key Issues with the Old Architecture:
+- Slow Fraud Decisions: Batch updates mean fraud analytics operate on stale data.
+- Inconsistent Reporting: If a record changes in the source database after a report runs, past reports cannot be reproduced accurately.
+- Scaling Bottlenecks: System cannot handle peak traffic surges (from normal 500 tx/sec up to 5,000 tx/sec).
+
+The Target Modern Architecture:
+We need a Hybrid Medallion Lakehouse Architecture powered by streaming:
+- Real-time Path (Hot Path): Payment events stream directly to a low-latency engine for real-time fraud scoring (<= 30 seconds latency requirement).
+- Storage Path (Cold/Warm Path): Events land in a cloud data lake in three refined stages:
+  * Bronze Layer (Raw): Exact copy of incoming payment events, immutable, preserved for auditing.
+  * Silver Layer (Cleansed/Enriched): Deduplicated events merged with customer and merchant historical context.
+  * Gold Layer (Curated Aggregates): Pre-computed business metrics for reporting APIs and BI dashboards.
+
+================================================================================
+2. Cloud Provider Selection: AWS vs. Azure
+================================================================================
+
+Both AWS and Azure are tier-1 cloud providers capable of handling this workload. For PayShield Bank, AWS (Amazon Web Services) is selected as the primary provider.
+
+Mapping of 9 core capabilities to AWS services:
+
+1. Compute Layer
+   - AWS Service: AWS Fargate (ECS) / EKS
+   - Role in PayShield Platform: Microservices host for Payment API and Analytics API. Auto-scales dynamically during payment spikes.
+
+2. Event Streaming
+   - AWS Service: Amazon MSK (Managed Streaming for Apache Kafka)
+   - Role in PayShield Platform: High-throughput, low-latency streaming ingestion layer handling up to 5,000 events/sec.
+
+3. Storage Layer
+   - AWS Service: Amazon S3 (Simple Storage Service)
+   - Role in PayShield Platform: Central immutable Object Store backing the Bronze, Silver, and Gold Lakehouse layers.
+
+4. Lakehouse Processing
+   - AWS Service: AWS Glue / Apache Spark on EMR
+   - Role in PayShield Platform: Distributed stream and batch processing engine using Delta Lake / Apache Iceberg formats.
+
+5. API Management
+   - AWS Service: Amazon API Gateway
+   - Role in PayShield Platform: Managed API fronting external traffic with rate limiting, WAF integration, and authentication routing.
+
+6. Identity & Access
+   - AWS Service: AWS IAM & AWS IAM Identity Center
+   - Role in PayShield Platform: Granular Role-Based Access Control (RBAC) across microservices and data pipelines.
+
+7. Secrets Management
+   - AWS Service: AWS Secrets Manager
+   - Role in PayShield Platform: Encrypted key store for database credentials, JWT keys, and API tokens with auto-rotation.
+
+8. Monitoring & Logs
+   - AWS Service: Amazon CloudWatch & AWS X-Ray
+   - Role in PayShield Platform: End-to-end distributed tracing, application logging, metric alarms, and performance dashboards.
+
+9. Governance & Audit
+   - AWS Service: AWS Lake Formation & AWS CloudTrail
+   - Role in PayShield Platform: Column/row-level data governance, PII data masking, and audit logging for 7-year regulatory compliance.
+
+================================================================================
+3. C4 Level 2 Container Diagram
+================================================================================
+
+                                    ┌────────────────────────────────────────────────────────┐
+                                    │                     PAYSHIELD BANK                     │
+                                    └────────────────────────────────────────────────────────┘
+                                                                │
+                                                     [Card Payment Channels]
+                                                                │
+                                                                ▼
+                                                   ┌─────────────────────────┐
+                                                   │   Amazon API Gateway    │
+                                                   │    (Ingestion Front)    │
+                                                   └────────────┬────────────┘
+                                                                │
+                                                                ▼
+                                                   ┌─────────────────────────┐
+                                                   │   Payment API Service   │
+                                                   │ (AWS ECS Fargate / Go)  │
+                                                   └──────┬────────────┬─────┘
+                                                          │            │
+                         ┌────────────────────────────────┘            └────────────────────────────────┐
+                         ▼                                                                              ▼
+     ┌───────────────────────────────────────┐                                      ┌───────────────────────────────────────┐
+     │      Real-Time Fraud Engine          │                                      │     Amazon MSK (Apache Kafka)         │
+     │   (In-Memory / Redis / Rules Engine)   │                                      │          (Event Stream)               │
+     └───────────────────┬───────────────────┘                                      └───────────────────┬───────────────────┘
+                         │                                                                              │
+                         ▼                                                                              ▼
+         [ Instant Fraud Score Response ]                                                   ┌──────────────────────┐
+                   (≤ 30s SLA)                                                              │  AWS Glue / Spark    │
+                                                                                            │ (Streaming Ingestion)│
+                                                                                            └───────────┬──────────┘
+                                                                                                        │
+                                                                                                        ▼
+                                                                                            ┌──────────────────────┐
+                                                                                            │   Bronze Lakehouse   │
+                                                                                            │ (S3 Raw Delta Table) │
+                                                                                            └───────────┬──────────┘
+                                                                                                        │
+                                                                                            ┌───────────┴──────────┐
+                                                                                            │ Spark Enrichment Job │
+                                                                                            └───────────┬──────────┘
+                                                                                                        │
+                                                                                                        ▼
+                                                                                            ┌──────────────────────┐
+                                                                                            │   Silver Lakehouse   │
+                                                                                            │(S3 Cleansed/SCD Typ2)│
+                                                                                            └───────────┬──────────┘
+                                                                                                        │
+                                                                                            ┌───────────┴──────────┐
+                                                                                            │ Spark Aggregator Job │
+                                                                                            └───────────┬──────────┘
+                                                                                                        │
+                                                                                                        ▼
+                                                                                            ┌──────────────────────┐
+                                                                                            │    Gold Lakehouse    │
+                                                                                            │(S3 Analytical Models)│
+                                                                                            └───────────┬──────────┘
+                                                                                                        │
+                                                                                                        ▼
+                                                                                            ┌──────────────────────┐
+                                                                                            │    Analytics API     │
+                                                                                            │ (FastAPI / Fargate)  │
+                                                                                            └───────────┬──────────┘
+                                                                                                        │
+                                                                                                        ▼
+                                                                                            ┌──────────────────────┐
+                                                                                            │  Executive Dashboard │
+                                                                                            │ (Web / Metabase/BI)  │
+                                                                                            └──────────────────────┘
+
+================================================================================
+4. Technical Rationale: Why This Fits PayShield's Workload
+================================================================================
+
+1. Handling 5,000 Transactions/Second (Peak Throughput)
+   - Kafka (MSK) decouples payment ingestion from analytics processing. If traffic spikes 10x, MSK buffers messages seamlessly without backpressure on the payment API.
+   - Fargate Container Auto-scaling dynamically spins up API tasks to match peak request rates.
+
+2. Meeting <= 30 Second Fraud SLA
+   - The Payment API publishes to Kafka while simultaneously evaluating the event against an in-memory/cache fraud rules engine.
+   - Streaming jobs directly consume from Kafka to update operational fraud feature stores within seconds.
+
+3. 7-Year Regulatory Auditability & Reproducibility
+   - The Bronze Layer on S3 stores immutable raw events (append-only).
+   - Using Delta Lake / Apache Iceberg storage formats provides "Time Travel" capabilities, allowing auditors to query the exact state of data as it existed on any historical date.
+
+4. Zero Downtime Migration (Gradual Transition)
+   - The containerized API layer can act as a Strangler Fig proxy: incoming transactions can be processed on-premise while a dual-write stream feeds the AWS cloud platform for validation before final cutover.

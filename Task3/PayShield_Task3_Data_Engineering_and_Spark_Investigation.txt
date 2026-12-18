@@ -1,0 +1,80 @@
+PayShield Modernization — Task 3: Data Engineering & Spark Optimization
+Medallion Ingestion Strategy, Streaming Anomaly Patterns & Spark Performance Tuning Blueprint
+
+================================================================================
+1. Medallion Architecture Design (Bronze -> Silver -> Gold)
+================================================================================
+
+The target platform processes payment events via Apache Spark Structured Streaming using a three-tier Medallion architecture back-ended by Delta Lake / Apache Iceberg storage.
+
+Medallion Layer Responsibilities:
+- Bronze Layer (Raw Storage): Ingests raw Kafka event payloads verbatim. Append-only, unvalidated raw schema preserving ingestion metadata (ingestion_ts, kafka_offset, source_file). Retained for 7 years.
+- Silver Layer (Cleansed & Enriched): Applies schema enforcement, deduplication, stateful watermarked event reordering, and SCD Type 2 point-in-time joins with MERCHANT_RISK. Formatted as Data Vault 2.0 / Silver entities.
+- Gold Layer (Curated Analytical Models): Pre-aggregates transaction volumes, success rates, and fraud metrics by date, merchant, and country. Formatted as Star Schema for fast API access.
+
+================================================================================
+2. Handling Core Streaming & Engineering Challenges
+================================================================================
+
+1. Late-Arriving Events:
+   - Mechanism: Structured Streaming Watermarking
+   - Solution: Define withWatermark("event_ts", "24 hours"). Events delayed beyond threshold are dropped from state memory or routed to cold catch-up batch processing.
+
+2. Out-of-Order Events:
+   - Mechanism: Stateful Event Time Processing
+   - Solution: Use event_ts instead of ingestion_ts for aggregations. Combine watermarks with windowing to reorder events before final state commit.
+
+3. Duplicate Events:
+   - Mechanism: Unique Key Deduplication
+   - Solution: Apply dropDuplicates(["event_id"]) within watermark windows in streaming, or MERGE INTO statement on Delta tables in Silver processing.
+
+4. Failed / Corrupt Records:
+   - Mechanism: Dead-Letter Queue (DLQ) & Quarantine
+   - Solution: Wrap JSON parsing in try-catch/schema validation. Valid records stream to Bronze; corrupted records land in s3://payshield-dlq/ for alert monitoring.
+
+5. Schema Changes:
+   - Mechanism: Schema Evolution & Enforce Schema
+   - Solution: Enable mergeSchema = true in Delta Lake writes to auto-add new fields while rejecting breaking type mutations (gated by spark.databricks.delta.schema.autoMerge.enabled).
+
+6. Incremental Processing:
+   - Mechanism: Delta Lake Change Data Feed (CDF)
+   - Solution: Use readStream with Delta CDF or Auto Loader (cloudFiles) to process only new append rows without full table scans.
+
+================================================================================
+3. Spark Join Performance Investigation Strategy
+================================================================================
+
+During peak load (5,000 transactions/second), the multi-table join PAYMENT_EVENT JOIN PAYMENT_TRANSACTION JOIN MERCHANT_RISK slows down significantly.
+
+1. Diagnostic Investigation Workflow:
+   - Partitions Check: Verify spark.sql.shuffle.partitions (default 200 is inappropriate for peak volume). Ensure dynamic allocation or explicit scaling matches cluster core density.
+   - Shuffle Spill Analysis: Check Spark UI for 'Spill (Memory)' and 'Spill (Disk)'. Excessive spilling indicates partition memory exhaustion during SortMergeJoin.
+   - Data Skew Identification: Inspect Spark UI Details for Stage -> Task Execution Times. If 1 or 2 tasks take minutes while others finish in seconds, extreme key skew exists (e.g., high-volume merchant IDs like M100).
+   - Spark UI Metrics: Review DAG Visualization, Executing Plan, and Task Max/Median Shuffle Read Metrics to spot uneven data distribution.
+
+2. Remediation & Optimization Techniques:
+   - Salting Key Technique: For skewed join keys (e.g., merchant_id), append a random salt integer (concat(merchant_id, '_', floor(rand() * 10))) to break up hot spots into parallel sub-joins.
+   - Repartitioning / Bucketing: Pre-bucket PAYMENT_EVENT and PAYMENT_TRANSACTION by transaction_id to eliminate shuffle entirely during joins.
+   - Pre-Aggregation: Aggregate high-volume PAYMENT_EVENT records down to transaction-level features prior to executing the join with dimensional tables.
+
+================================================================================
+4. Critical Evaluation: Should We Use Broadcast Join for MERCHANT_RISK?
+================================================================================
+
+Question: PAYMENT_EVENT contains millions of rows, while MERCHANT_RISK contains only a few thousand records. Should we consider a Broadcast Join?
+
+Verdict: YES, a Broadcast Join SHOULD be used for MERCHANT_RISK, but WITH SPECIFIC DESIGN CAVEATS.
+
+Detailed Technical Rationale:
+1. Memory Footprint Comparison: MERCHANT_RISK contains only a few thousand rows (~few megabytes). This fits comfortably within the default Spark broadcast threshold (spark.sql.autoBroadcastJoinThreshold = 10MB) and worker executor RAM, avoiding costly Shuffle SortMergeJoins across millions of PAYMENT_EVENT rows.
+2. Elimination of Network Shuffle: Broadcasting MERCHANT_RISK copies the small dimension table to all Spark executors once. The large PAYMENT_EVENT stream can be processed locally on each partition without exchanging gigabytes of payment event data across the network.
+3. Critical Caveat — Streaming-to-Batch Join Rules: In Spark Structured Streaming, joining a streaming DataFrame (PAYMENT_EVENT) with a static DataFrame (MERCHANT_RISK) using broadcast(dim_merchant) is fully supported. However, updates to MERCHANT_RISK won't reflect dynamically unless state is refreshed or joined using explicit stream-stream/watermark logic.
+4. Solution Syntax Implementation:
+
+from pyspark.sql.functions import broadcast
+
+enriched_df = payment_events_df.join(
+    broadcast(merchant_risk_df),
+    on="merchant_id",
+    how="inner"
+)
