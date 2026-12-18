@@ -221,3 +221,12 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# AWS credentials
+.aws/
+*.pem
+*.key
+
+# IDE settings
+.vscode/
+.idea/
